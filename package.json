@@ -14,10 +14,12 @@
     "realtime": ". ./.envrc && yarn workspace realtime"
   },
   "resolutions": {
+    "adm-zip": "^0.6.1",
     "brace-expansion": "^2.1.6",
     "braces": "^3.0.3",
     "cross-spawn": "^7.1.1",
     "follow-redirects": "^1.16.2",
+    "handlebars": "^4.7.10",
     "image-size": "2.0.4",
     "js-yaml": "^4.3.2",
     "jsonpath-plus": "^10.3.0",
