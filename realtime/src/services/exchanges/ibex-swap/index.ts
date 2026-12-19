@@ -228,6 +228,9 @@ export const IbexSwapExchangeService = async ({
 
   const markPairUnsupported = async () => {
     hasFallenBack = true
+    // From here the pair is priced by the legacy leg. Whatever Swap Rates last
+    // said about it must not keep being served in front of that.
+    lastKnownGood.clear()
     await LocalCacheService().set<number>({
       key: cacheKeyUnsupported,
       value: 1,
@@ -391,7 +394,8 @@ export const IbexSwapExchangeService = async ({
       })
       lastKnownGood.set(rates)
 
-      return tickerFromRaw({ ...rates, timestamp })
+      // stamped now: `timestamp` above predates the request
+      return tickerFromRaw({ ...rates, timestamp: new Date().getTime() })
     } catch (error) {
       baseLogger.error({ error }, "IbexSwap unknown error")
       return new UnknownExchangeServiceError(error.message || error)

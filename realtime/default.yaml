@@ -33,8 +33,9 @@ exchanges:
     # this, one failed call left USD unpriced and the pod was restarted for it.
     # 0 turns it off.
     staleIfErrorSeconds: 300
-    # How long a failed request holds the next one back.
-    errorBackoffSeconds: 30
+    # How long a failed request holds the next one back. Keep it under the
+    # cron interval above unless skipping ticks is the intent.
+    errorBackoffSeconds: 10
     # Mirrors IBEX_RATES_V2_DEFAULT_TIMEOUT_MS in
     # src/services/exchanges/ibex — this copy exists for deployments that
     # replace the exchanges list wholesale, and a unit test asserts the two

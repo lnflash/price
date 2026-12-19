@@ -487,7 +487,7 @@ describe("IbexSwapExchangeService", () => {
       expect(set).toHaveBeenCalledWith({
         key: `${ratesKey}:status`,
         value: 500,
-        ttlSecs: 30,
+        ttlSecs: 10,
       })
     })
 
@@ -560,6 +560,33 @@ describe("IbexSwapExchangeService", () => {
         ask: toPrice(71000),
         timestamp: expect.any(Number),
       })
+    })
+
+    it("drops what it holds once Swap Rates stops supporting the pair", async () => {
+      const { store } = mockStatefulLocalCache()
+      ;(axios.get as jest.Mock).mockResolvedValue(mockAxiosResponse)
+      const legacyTicker = {
+        bid: toPrice(64400),
+        ask: toPrice(64400),
+        timestamp: toTimestamp(1_700_000_000_000),
+      }
+      jest
+        .spyOn(IbexImpl, "IbexExchangeService")
+        .mockResolvedValue({ fetchTicker: jest.fn(async () => legacyTicker) })
+      const service = await build()
+      await service.fetchTicker()
+
+      store.delete(ratesKey)
+      ;(axios.get as jest.Mock).mockResolvedValue({
+        status: 400,
+        data: { error: "to currency is not supported" },
+      })
+
+      // the tick that discovers it still answers with what it held...
+      await expect(service.fetchTicker()).resolves.toEqual(swapTicker)
+      await settle()
+      // ...and every tick after that is the legacy leg's own answer
+      await expect(service.fetchTicker()).resolves.toEqual(legacyTicker)
     })
 
     it("serves nothing stale when staleIfErrorSeconds is 0", async () => {
@@ -1046,7 +1073,7 @@ describe("IbexSwapExchangeService", () => {
       // both legs down must not mean an uncapped probe on every 15s tick
       expect((axios.get as jest.Mock).mock.calls).toHaveLength(1)
       expect(set).toHaveBeenCalledWith(
-        expect.objectContaining({ key: statusKey, value: 503, ttlSecs: 30 }),
+        expect.objectContaining({ key: statusKey, value: 503, ttlSecs: 10 }),
       )
 
       // and the backoff still holds once the unsupported flag ages out — the

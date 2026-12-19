@@ -201,9 +201,14 @@ export const IbexExchangeService = async ({
 
       if (!ibexResp.rate)
         return new UnknownExchangeServiceError("Invalid Response. No rate found.")
+      // Stamped now, not with the `timestamp` taken before the request: a
+      // slow answer would otherwise arrive already most of the way to stale.
       // Checked before it is cached or remembered: a rate the ticker would
       // reject must not become the value served for the next several minutes.
-      const ticker = tickerFromRaw({ rate: ibexResp.rate, timestamp })
+      const ticker = tickerFromRaw({
+        rate: ibexResp.rate,
+        timestamp: new Date().getTime(),
+      })
       if (ticker instanceof Error) return ticker
 
       await LocalCacheService().set<IbexRates>({

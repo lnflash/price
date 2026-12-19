@@ -21,7 +21,13 @@ export const DEFAULT_STALE_IF_ERROR_SECS = 300
 // gaps also stretched every backoff: with `cacheSeconds: 600`, one 5xx locked
 // the pair out of IBEX for ten minutes. Override with
 // `config.errorBackoffSeconds`.
-export const DEFAULT_ERROR_BACKOFF_SECS = 30
+//
+// Deliberately shorter than the 15s polling tick. The store drops a ticker
+// after 30s, so a backoff that swallows even one tick turns a single failed
+// request on a cold start — when there is no last rate to serve — into 45s
+// without a price. At 10s every tick still retries; the backoff only stops a
+// burst inside one tick.
+export const DEFAULT_ERROR_BACKOFF_SECS = 10
 
 export const secondsFromConfig = ({
   value,
@@ -42,6 +48,7 @@ export const secondsFromConfig = ({
 export type LastKnownGood<T> = {
   set: (value: T) => void
   get: () => T | undefined
+  clear: () => void
   ageMs: () => number | undefined
 }
 
@@ -64,6 +71,9 @@ export const LastKnownGood = <T>({
       // A clock stepped backwards must not make an old rate look young.
       if (age < 0 || age > maxAgeMs) return undefined
       return entry.value
+    },
+    clear: () => {
+      entry = undefined
     },
     ageMs,
   }

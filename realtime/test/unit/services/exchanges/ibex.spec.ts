@@ -402,7 +402,7 @@ describe("IbexExchangeService", () => {
       expect(set).toHaveBeenCalledWith({
         key: `${cacheKeyFor(quote)}:status`,
         value: 503,
-        ttlSecs: 30,
+        ttlSecs: 10,
       })
     })
 
@@ -418,9 +418,34 @@ describe("IbexExchangeService", () => {
       expect(sdkGetRate).toHaveBeenCalledTimes(1)
 
       // and it asks again as soon as the backoff is over
-      clock = 31_000
+      clock = 11_000
       await service.fetchTicker()
       expect(sdkGetRate).toHaveBeenCalledTimes(2)
+    })
+
+    it("retries on the very next 15s tick when it holds nothing", async () => {
+      // a cold start that meets one failed call must not sit out a tick: the
+      // store drops USD 30s after its last good ticker
+      sdkGetRate.mockResolvedValueOnce(new ApiError(new Error("502 from IBEX")))
+      sdkGetRate.mockResolvedValue({ rate: 64000 })
+      const service = await build()
+
+      expect(await service.fetchTicker()).toBeInstanceOf(UnknownExchangeServiceError)
+      clock = 15_000
+      expect(await service.fetchTicker()).not.toBeInstanceOf(Error)
+    })
+
+    it("stamps a slow answer when it arrives, not when it was asked for", async () => {
+      sdkGetRate.mockImplementation(
+        () => new Promise((resolve) => setTimeout(() => resolve({ rate: 64000 }), 150)),
+      )
+      const service = await build()
+
+      const asked = new Date().getTime()
+      const ticker = await service.fetchTicker()
+      if (ticker instanceof Error) throw ticker
+
+      expect(ticker.timestamp - asked).toBeGreaterThanOrEqual(140)
     })
 
     it("logs the episode once each way", async () => {

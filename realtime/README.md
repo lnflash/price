@@ -39,7 +39,7 @@ Both IBEX providers (`ibex`, `ibex-swap`) take these per exchange entry, under `
 | --- | --- | --- |
 | `cacheSeconds` | `180` | How long a fetched rate is reused before IBEX is asked again. |
 | `staleIfErrorSeconds` | `300` | How much longer the last fetched rate is served when that refresh fails. `0` turns it off. |
-| `errorBackoffSeconds` | `30` | How long a failed request holds the next one back. |
+| `errorBackoffSeconds` | `10` | How long a failed request holds the next one back. Keep it under the cron interval unless skipping ticks is the intent. |
 
 The oldest rate either provider will ever return is `cacheSeconds +
 staleIfErrorSeconds`, counted from the moment it was fetched. Once a rate is
