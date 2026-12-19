@@ -5,6 +5,7 @@ import { Realtime } from "@app"
 import { getStatus, startWatchers } from "@app/realtime"
 
 import { ServiceStatus } from "@domain/index"
+import { onProcessStall, startProcessStallWatch } from "@domain/exchanges"
 import { PriceNotAvailableError } from "@domain/price"
 
 import { baseLogger } from "@services/logger"
@@ -93,6 +94,13 @@ export const startServer = () => {
     grpc.ServerCredentials.createInsecure(),
     async () => {
       baseLogger.info(`Price server running on port ${port}`)
+      onProcessStall((lostMs) =>
+        baseLogger.warn(
+          { lostMs },
+          "Process was frozen; keeping the prices held before the freeze until the next refresh",
+        ),
+      )
+      startProcessStallWatch()
       startWatchers(async () => {
         const status = await getStatus()
         if (status instanceof Error) {
