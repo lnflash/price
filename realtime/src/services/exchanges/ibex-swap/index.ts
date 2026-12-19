@@ -16,6 +16,12 @@ import IbexClient, { IbexUrls } from "ibex-client"
 import { AuthenticationError } from "ibex-client/dist/errors"
 import { IBEX } from "@config"
 
+import {
+  DEFAULT_ERROR_BACKOFF_SECS,
+  DEFAULT_STALE_IF_ERROR_SECS,
+  LastKnownGood,
+  secondsFromConfig,
+} from "../last-known-good"
 import { AuthCache } from "../ibex/cache"
 import { getIbexId, IBEX_RATES_V2_DEFAULT_TIMEOUT_MS, IbexExchangeService } from "../ibex"
 
@@ -141,7 +147,26 @@ export const IbexSwapExchangeService = async ({
   const baseUrl = IbexUrls[IBEX.environment].hubUrl
 
   const cacheKey = `${CacheKeys.CurrentTicker}:IbexSwap:${base}:${quote}`
-  const cacheTtlSecs = Number(cacheSeconds)
+  const cacheTtlSecs = cacheSeconds > 0 ? cacheSeconds : 300
+
+  // See ../last-known-good. Swap Rates answers are reused for `cacheSeconds`;
+  // if the refresh after that fails, the same rates keep being served for up
+  // to `staleIfErrorSeconds` more. Only rates Swap Rates itself returned are
+  // remembered here — the legacy leg keeps its own, so an executable rate and
+  // a mid-market one are never substituted for each other.
+  const staleIfErrorSecs = secondsFromConfig({
+    value: config?.staleIfErrorSeconds,
+    fallback: DEFAULT_STALE_IF_ERROR_SECS,
+    allowZero: true,
+  })
+  const errorBackoffSecs = secondsFromConfig({
+    value: config?.errorBackoffSeconds,
+    fallback: DEFAULT_ERROR_BACKOFF_SECS,
+  })
+  const lastKnownGood = LastKnownGood<IbexSwapRates>({
+    maxAgeMs: (cacheTtlSecs + staleIfErrorSecs) * 1000,
+  })
+  const getLastKnownGood = () => (staleIfErrorSecs > 0 ? lastKnownGood.get() : undefined)
   const cacheKeyStatus = `${cacheKey}:status`
   const cacheKeyUnsupported = `${cacheKey}:unsupported`
 
@@ -190,16 +215,22 @@ export const IbexSwapExchangeService = async ({
     )
   }
 
+  // The backoff has its own clock. It used to share the rate cache's TTL, so
+  // with `cacheSeconds: 600` a single 5xx from IBEX kept this pair from asking
+  // again for ten minutes — an outage the pod could only end by being killed.
   const cacheErrorStatus = async (status: number) => {
     await LocalCacheService().set<number>({
       key: cacheKeyStatus,
       value: status,
-      ttlSecs: toSeconds(cacheTtlSecs > 0 ? cacheTtlSecs : 300),
+      ttlSecs: toSeconds(errorBackoffSecs),
     })
   }
 
   const markPairUnsupported = async () => {
     hasFallenBack = true
+    // From here the pair is priced by the legacy leg. Whatever Swap Rates last
+    // said about it must not keep being served in front of that.
+    lastKnownGood.clear()
     await LocalCacheService().set<number>({
       key: cacheKeyUnsupported,
       value: 1,
@@ -359,10 +390,12 @@ export const IbexSwapExchangeService = async ({
       await LocalCacheService().set<IbexSwapRates>({
         key: cacheKey,
         value: rates,
-        ttlSecs: toSeconds(cacheTtlSecs > 0 ? cacheTtlSecs : 300),
+        ttlSecs: toSeconds(cacheTtlSecs),
       })
+      lastKnownGood.set(rates)
 
-      return tickerFromRaw({ ...rates, timestamp })
+      // stamped now: `timestamp` above predates the request
+      return tickerFromRaw({ ...rates, timestamp: new Date().getTime() })
     } catch (error) {
       baseLogger.error({ error }, "IbexSwap unknown error")
       return new UnknownExchangeServiceError(error.message || error)
@@ -403,7 +436,7 @@ export const IbexSwapExchangeService = async ({
     }
   }
 
-  const fetchTicker = async (): Promise<Ticker | ServiceError> => {
+  const fetchFreshTicker = async (): Promise<Ticker | ServiceError> => {
     // A pair Swap Rates has told us it does not support goes straight to the
     // legacy provider, ahead of the cached-error backoff inside
     // `fetchViaSwapRates` — a transient 500 on BTC:JMD must not knock the home
@@ -438,6 +471,75 @@ export const IbexSwapExchangeService = async ({
     // status TTL. Keep serving legacy until a probe actually succeeds.
     if (hasFallenBack) return fetchViaLegacyProvider("probe-failed")
     return result
+  }
+
+  // One refresh per pair at a time: the polling loop ticks every 15s, and a
+  // slow IBEX must not stack a new wait behind the shared lock on every tick.
+  let refreshInFlight: Promise<Ticker | ServiceError> | undefined
+  const refresh = (): Promise<Ticker | ServiceError> => {
+    if (!refreshInFlight) {
+      refreshInFlight = fetchFreshTicker().finally(() => {
+        refreshInFlight = undefined
+      })
+    }
+    return refreshInFlight
+  }
+
+  // Logged once per episode, both ways.
+  let servingLastKnownGood = false
+  const noteRefreshOutcome = (result: Ticker | ServiceError) => {
+    if (result instanceof Error) {
+      if (servingLastKnownGood) return
+      servingLastKnownGood = true
+      const ageMs = lastKnownGood.ageMs() ?? 0
+      baseLogger.warn(
+        {
+          base,
+          quote,
+          exchangeName: "IbexSwap",
+          stale: true,
+          error: result.message,
+          ageSeconds: Math.round(ageMs / 1000),
+          maxAgeSeconds: cacheTtlSecs + staleIfErrorSecs,
+        },
+        "IbexSwap: refresh failed, serving the last known rates until it recovers or ages out",
+      )
+      return
+    }
+    if (!servingLastKnownGood) return
+    servingLastKnownGood = false
+    baseLogger.warn(
+      { base, quote, exchangeName: "IbexSwap", stale: false },
+      "IbexSwap: refresh recovered, serving fresh rates again",
+    )
+  }
+
+  const fetchTicker = async (): Promise<Ticker | ServiceError> => {
+    const timestamp = new Date().getTime()
+
+    // Nothing Swap Rates returned is held for this pair (cold start, the last
+    // rates aged out, or a pair served by the legacy leg, which keeps its
+    // own): the caller gets whatever the refresh says, errors included.
+    const lastRates = getLastKnownGood()
+    if (lastRates === undefined) {
+      const result = await refresh()
+      // Only a success is worth noting here (it closes an episode); a failure
+      // with nothing held is not "serving the last known rate", and the
+      // polling loop already logs it.
+      if (!(result instanceof Error)) noteRefreshOutcome(result)
+      return result
+    }
+
+    // Still inside the normal cache lifetime — no request to make, and no
+    // reason to queue behind another pair's.
+    const cachedRates = await getCachedRates()
+    if (cachedRates) return tickerFromRaw({ ...cachedRates, timestamp })
+
+    // Past it: answer now with the rates we hold and refresh behind them. The
+    // next tick picks the new ones up from the cache; a failure costs nothing
+    // until the last rates reach their age limit.
+    refresh().then(noteRefreshOutcome)
+    return tickerFromRaw({ ...lastRates, timestamp })
   }
 
   return { fetchTicker }
