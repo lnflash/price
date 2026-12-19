@@ -1,0 +1,105 @@
+name: Publish images
+
+# Builds the realtime and history images from main and pushes them to GitHub's
+# container registry, so that what the clusters run is built by CI from a
+# known commit rather than by hand on a laptop.
+#
+# Each image is pushed as ghcr.io/<owner>/price/<service> with two tags: the
+# full commit sha and `main`. Deployments pin the digest printed in the job
+# summary, never a tag.
+#
+# Publishing is not deploying: nothing picks a new image up until the chart
+# (lnflash/charts, charts/price/values.yaml) is changed to its digest.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/publish-image.yml"
+      - "package.json"
+      - "yarn.lock"
+      - "history/**"
+      - "realtime/**"
+  workflow_dispatch:
+
+# One publish per ref at a time, and never cancel one mid-push.
+concurrency:
+  group: publish-image-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish ${{ matrix.service }} image
+    # A manual run from any other branch builds nothing: only main is published.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: history
+            dockerfile: history/Dockerfile
+          - service: realtime
+            dockerfile: realtime/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Image name and build time
+        id: meta
+        env:
+          OWNER: ${{ github.repository_owner }}
+          SERVICE: ${{ matrix.service }}
+        run: |
+          # the registry requires a lowercase name
+          echo "image=ghcr.io/${OWNER,,}/price/${SERVICE}" >> "$GITHUB_OUTPUT"
+          echo "buildtime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        id: build
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          # The cluster nodes are amd64. Said out loud because an arm64 image
+          # built on a Mac crash-loops there with an exec format error.
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ github.sha }}
+            ${{ steps.meta.outputs.image }}:main
+          build-args: |
+            BUILDTIME=${{ steps.meta.outputs.buildtime }}
+            COMMITHASH=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ steps.meta.outputs.buildtime }}
+      - name: Summary
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SERVICE: ${{ matrix.service }}
+        run: |
+          {
+            echo "### ${SERVICE}"
+            echo
+            echo "Pin this in the chart:"
+            echo
+            echo '```'
+            echo "repository: ${IMAGE}"
+            echo "digest: \"${DIGEST}\""
+            echo "git_ref: \"${GITHUB_SHA::7}\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
