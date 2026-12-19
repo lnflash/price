@@ -25,7 +25,16 @@ exchanges:
   provider: "ibex"
   cron: "*/15 * * * * *"
   config:
+    # How long a fetched rate is reused before IBEX is asked again.
     cacheSeconds: 180
+    # If that refresh fails, the last fetched rate keeps being served for up to
+    # this much longer, so the oldest rate this provider can ever return is
+    # cacheSeconds + staleIfErrorSeconds. IBEX is the only USD source: without
+    # this, one failed call left USD unpriced and the pod was restarted for it.
+    # 0 turns it off.
+    staleIfErrorSeconds: 300
+    # How long a failed request holds the next one back.
+    errorBackoffSeconds: 30
     # Mirrors IBEX_RATES_V2_DEFAULT_TIMEOUT_MS in
     # src/services/exchanges/ibex — this copy exists for deployments that
     # replace the exchanges list wholesale, and a unit test asserts the two

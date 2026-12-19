@@ -454,6 +454,127 @@ describe("IbexSwapExchangeService", () => {
       }),
     )
   })
+  // The outage this block exists for, as seen on the test cluster: one 5xx
+  // from IBEX at the moment the rate cache expired left USD unpriced, and the
+  // status backoff — which shared the rate cache's TTL — kept the provider
+  // from asking again for `cacheSeconds`.
+  describe("when a refresh fails", () => {
+    const ratesKey = `${CacheKeys.CurrentTicker}:IbexSwap:BTC:USD`
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 20))
+    const swapTicker = {
+      bid: toPrice(63968.8481),
+      ask: toPrice(64870.7251),
+      timestamp: expect.any(Number),
+    }
+
+    const build = async (config: IbexSwapConfig = {}) => {
+      const service = await IbexSwapExchangeService({
+        base: "BTC",
+        quote: "USD",
+        config: { cacheSeconds: 600, ...config },
+      })
+      if (service instanceof Error) throw service
+      return service
+    }
+
+    it("backs off for errorBackoffSeconds, not for the rate cache's lifetime", async () => {
+      ;(axios.get as jest.Mock).mockResolvedValue({ data: {}, status: 500 })
+      const { set } = mockLocalCache()
+      const service = await build()
+
+      await service.fetchTicker()
+
+      expect(set).toHaveBeenCalledWith({
+        key: `${ratesKey}:status`,
+        value: 500,
+        ttlSecs: 30,
+      })
+    })
+
+    it("honours a configured errorBackoffSeconds", async () => {
+      ;(axios.get as jest.Mock).mockResolvedValue({ data: {}, status: 500 })
+      const { set } = mockLocalCache()
+      const service = await build({ errorBackoffSeconds: 5 })
+
+      await service.fetchTicker()
+
+      expect(set).toHaveBeenCalledWith(expect.objectContaining({ ttlSecs: 5 }))
+    })
+
+    it("keeps serving the last Swap Rates answer", async () => {
+      const { store } = mockStatefulLocalCache()
+      ;(axios.get as jest.Mock).mockResolvedValue(mockAxiosResponse)
+      const legacy = jest.spyOn(IbexImpl, "IbexExchangeService")
+      const service = await build()
+      await expect(service.fetchTicker()).resolves.toEqual(swapTicker)
+
+      store.delete(ratesKey) // the rate cache reaches its TTL
+      ;(axios.get as jest.Mock).mockResolvedValue({ data: {}, status: 500 })
+
+      await expect(service.fetchTicker()).resolves.toEqual(swapTicker)
+      await settle()
+      // while the backoff holds, too
+      await expect(service.fetchTicker()).resolves.toEqual(swapTicker)
+      await settle()
+
+      // executable rates are never swapped for the legacy mid-market ones
+      expect(legacy).not.toHaveBeenCalled()
+    })
+
+    it("stops once the rates are older than cacheSeconds + staleIfErrorSeconds", async () => {
+      const { store } = mockStatefulLocalCache()
+      ;(axios.get as jest.Mock).mockResolvedValue(mockAxiosResponse)
+      const service = await build({ staleIfErrorSeconds: 120 })
+      await service.fetchTicker()
+
+      store.delete(ratesKey)
+      ;(axios.get as jest.Mock).mockResolvedValue({ data: {}, status: 500 })
+      const realNow = Date.now
+      let clock = (600 + 119) * 1000
+      jest.spyOn(Date, "now").mockImplementation(() => realNow() + clock)
+
+      expect(await service.fetchTicker()).not.toBeInstanceOf(Error)
+      await settle()
+
+      clock = (600 + 121) * 1000
+      expect(await service.fetchTicker()).toBeInstanceOf(UnknownExchangeServiceError)
+    })
+
+    it("picks the new rates up once IBEX answers again", async () => {
+      const { store } = mockStatefulLocalCache()
+      ;(axios.get as jest.Mock).mockResolvedValue(mockAxiosResponse)
+      const service = await build()
+      await service.fetchTicker()
+
+      store.delete(ratesKey)
+      ;(axios.get as jest.Mock).mockResolvedValue({
+        status: 200,
+        data: { rate: 70000, inverseRate: 71000 },
+      })
+
+      // this tick still answers with what it holds; the refresh runs behind it
+      await expect(service.fetchTicker()).resolves.toEqual(swapTicker)
+      await settle()
+      await expect(service.fetchTicker()).resolves.toEqual({
+        bid: toPrice(70000),
+        ask: toPrice(71000),
+        timestamp: expect.any(Number),
+      })
+    })
+
+    it("serves nothing stale when staleIfErrorSeconds is 0", async () => {
+      const { store } = mockStatefulLocalCache()
+      ;(axios.get as jest.Mock).mockResolvedValue(mockAxiosResponse)
+      const service = await build({ staleIfErrorSeconds: 0 })
+      await service.fetchTicker()
+
+      store.delete(ratesKey)
+      ;(axios.get as jest.Mock).mockResolvedValue({ data: {}, status: 500 })
+
+      expect(await service.fetchTicker()).toBeInstanceOf(UnknownExchangeServiceError)
+    })
+  })
+
   describe("currencies Swap Rates does not support", () => {
     // Verified live against sandbox: GET /rates?from=2&to=28 (JMD) answers
     // 400 {"error":"to currency is not supported"} — likewise HTG and CAD.
@@ -678,10 +799,14 @@ describe("IbexSwapExchangeService", () => {
         .spyOn(IbexImpl, "IbexExchangeService")
         .mockResolvedValue({ fetchTicker: legacyFetchTicker })
 
+      // `staleIfErrorSeconds: 0` switches off last-known-good serving, which
+      // would otherwise answer the failed probe below with the Swap Rates
+      // ticker it already holds (covered in its own describe block). What this
+      // test pins is the flag, so it needs the raw probe result.
       const service = await IbexSwapExchangeService({
         base: "BTC",
         quote: "JMD",
-        config: { cacheSeconds: 300 },
+        config: { cacheSeconds: 300, staleIfErrorSeconds: 0 },
       })
       if (service instanceof Error) throw service
 
@@ -921,7 +1046,7 @@ describe("IbexSwapExchangeService", () => {
       // both legs down must not mean an uncapped probe on every 15s tick
       expect((axios.get as jest.Mock).mock.calls).toHaveLength(1)
       expect(set).toHaveBeenCalledWith(
-        expect.objectContaining({ key: statusKey, value: 503, ttlSecs: 300 }),
+        expect.objectContaining({ key: statusKey, value: 503, ttlSecs: 30 }),
       )
 
       // and the backoff still holds once the unsupported flag ages out — the
